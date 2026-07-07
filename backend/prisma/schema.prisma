@@ -1,0 +1,93 @@
+// Prisma schema for the cinema seat reservation system.
+// PostgreSQL is the single serialization point that guarantees correctness
+// across all backend instances.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum SeatStatus {
+  AVAILABLE
+  HELD
+  RESERVED
+}
+
+enum ReservationStatus {
+  CONFIRMED
+  CANCELLED
+  EXPIRED
+}
+
+enum BookingSource {
+  FRONTEND
+  PARTNER
+  SIMULATION
+}
+
+model Show {
+  id       String   @id @default(uuid()) @db.Uuid
+  title    String
+  startsAt DateTime
+  seats    Seat[]
+
+  reservations Reservation[]
+
+  @@map("shows")
+}
+
+model Seat {
+  id      String     @id @default(uuid()) @db.Uuid
+  showId  String     @map("show_id") @db.Uuid
+  label   String
+  status  SeatStatus @default(AVAILABLE)
+  // Auxiliary optimistic-lock counter; bumped on every status change.
+  version Int        @default(0)
+
+  show             Show              @relation(fields: [showId], references: [id], onDelete: Cascade)
+  reservationSeats ReservationSeat[]
+
+  // A given label is unique within a show.
+  @@unique([showId, label])
+  @@index([showId, status])
+  @@map("seats")
+}
+
+model Reservation {
+  id        String            @id @default(uuid()) @db.Uuid
+  userId    String            @map("user_id")
+  showId    String            @map("show_id") @db.Uuid
+  status    ReservationStatus @default(CONFIRMED)
+  source    BookingSource     @default(FRONTEND)
+  createdAt DateTime          @default(now()) @map("created_at")
+  updatedAt DateTime          @updatedAt @map("updated_at")
+  // Null => no expiry (permanent). Otherwise a HELD reservation auto-expires.
+  expiresAt DateTime?         @map("expires_at")
+
+  show  Show              @relation(fields: [showId], references: [id], onDelete: Cascade)
+  seats ReservationSeat[]
+
+  @@index([status, expiresAt])
+  @@index([userId])
+  @@map("reservations")
+}
+
+model ReservationSeat {
+  id            String @id @default(uuid()) @db.Uuid
+  reservationId String @map("reservation_id") @db.Uuid
+  seatId        String @map("seat_id") @db.Uuid
+  // Denormalized copy of the owning reservation's status so we can enforce a
+  // partial unique index (see migration): at most ONE active row per seat.
+  active        Boolean @default(true)
+
+  reservation Reservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  seat        Seat        @relation(fields: [seatId], references: [id], onDelete: Cascade)
+
+  @@index([reservationId])
+  @@index([seatId])
+  @@map("reservation_seats")
+}

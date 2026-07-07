@@ -1,0 +1,135 @@
+# Full multi-instance stack:
+#   nginx (load balancer) -> api-1, api-2 (NestJS) -> postgres + redis
+#   web (Next.js) -> nginx
+#
+# Correctness across the two API replicas is guaranteed by PostgreSQL (single
+# serialization point) and real-time fan-out works across replicas via the
+# Redis Socket.IO adapter.
+#
+# INSECURE_TLS is an opt-in build arg (default false) for networks with SSL
+# inspection whose corporate CA isn't in the container trust store:
+#   INSECURE_TLS=true docker compose up -d --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: cinema
+      POSTGRES_PASSWORD: cinema
+      POSTGRES_DB: cinema
+    ports:
+      # Host port 5433 avoids clashing with a locally-installed Postgres on 5432.
+      - '5433:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U cinema']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    ports:
+      - '6379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # One-shot: apply migrations + seed, then exit.
+  migrate:
+    build:
+      context: ./backend
+      args:
+        INSECURE_TLS: ${INSECURE_TLS:-false}
+    command: sh -c "pnpm prisma:migrate && pnpm prisma:seed"
+    environment:
+      DATABASE_URL: postgresql://cinema:cinema@postgres:5432/cinema?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api-1:
+    build:
+      context: ./backend
+      args:
+        INSECURE_TLS: ${INSECURE_TLS:-false}
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      INSTANCE_ID: api-1
+      DATABASE_URL: postgresql://cinema:cinema@postgres:5432/cinema?schema=public
+      REDIS_URL: redis://redis:6379
+      PARTNER_API_KEYS: partner-dev-key
+      CORS_ORIGIN: '*'
+      ENABLE_REDIS_ADAPTER: 'true'
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:4000/api/health']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  api-2:
+    build:
+      context: ./backend
+      args:
+        INSECURE_TLS: ${INSECURE_TLS:-false}
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      INSTANCE_ID: api-2
+      DATABASE_URL: postgresql://cinema:cinema@postgres:5432/cinema?schema=public
+      REDIS_URL: redis://redis:6379
+      PARTNER_API_KEYS: partner-dev-key
+      CORS_ORIGIN: '*'
+      ENABLE_REDIS_ADAPTER: 'true'
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:4000/api/health']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  nginx:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - '8080:8080'
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        # Browser talks to the API through the load balancer.
+        NEXT_PUBLIC_API_URL: http://localhost:8080
+        INSECURE_TLS: ${INSECURE_TLS:-false}
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8080
+    ports:
+      - '3000:3000'
+    depends_on:
+      - nginx
+
+volumes:
+  pgdata:
